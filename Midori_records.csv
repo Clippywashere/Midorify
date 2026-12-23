@@ -1,0 +1,5 @@
+Record ID,Area Name,Waste Type,Quantity (kg),Collection Date,Status
+C001,Central Park,Plastic,25.5,15-12-2026,Collected
+C002,Riverside,Paper,18.0,16-12-2026,Collected
+C003,Central Park,Organic,12.75,17-12-2026,Collected
+C004,Riverside,Other,9.5,18-12-2026,Pending

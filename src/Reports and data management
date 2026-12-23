@@ -1,5 +1,5 @@
 """
-GreenCity - Part D (Items 3, 4, 5 only)
+D part
 3. Load previous records (Midori_records.csv read-only + recycling.json)
 4. Generate area-wise waste report
 5. Generate environmental performance report (printed + saved to .txt)
