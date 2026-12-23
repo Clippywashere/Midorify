@@ -1,0 +1,386 @@
+"""
+GreenCity - Part D (Items 3, 4, 5 only)
+3. Load previous records (Midori_records.csv read-only + recycling.json)
+4. Generate area-wise waste report
+5. Generate environmental performance report (printed + saved to .txt)
+"""
+
+import csv
+import json
+import os
+import re
+from datetime import datetime
+
+# --- Config & constants (share keys/names with teammates) ---
+COLLECTIONS_FILE = "Midori_records.csv"   # Read-only: never created/modified
+RECYCLING_FILE   = "recycling.json"
+REPORT_FILE      = "environmental_report.txt"
+
+CSV_HEADERS      = ["Record ID", "Area Name", "Waste Type", "Quantity (kg)", "Collection Date", "Status"]
+RECYCLABLE_TYPES = {"Plastic", "Paper", "Metal", "Glass", "Organic"}
+WASTE_TYPES      = RECYCLABLE_TYPES | {"Other"}
+VALID_STATUSES   = {"Pending", "Collected"}
+JSON_KEYS        = {"transaction_id", "record_id", "material", "quantity_recycled", "date"}
+LOW_RATE         = 30.0   # recycling rate target (%)
+
+REC_ID_RE = re.compile(r"^C[0-9]{3,}$")
+TX_ID_RE  = re.compile(r"^R[0-9]{3,}$")
+AREA_RE   = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9][A-Za-z0-9 \-'.,()&/]{1,39}$")
+QTY_RE    = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+DATE_RE   = re.compile(r"^[0-9]{2}-[0-9]{2}-[0-9]{4}$")
+
+
+# --- Helpers ---
+def normalize_area(name):
+    return " ".join(word.capitalize() for word in name.split())
+
+
+def pct(part, whole):
+    return (part / whole) * 100.0 if whole > 0 else 0.0
+
+
+def is_below_target(recycled, collected):
+    return collected > 0 and round(pct(recycled, collected), 2) < LOW_RATE
+
+
+def parse_qty(val, allow_str=True):
+    """Return positive float rounded to 2 decimals, or None."""
+    if allow_str and isinstance(val, str):
+        text = val.strip()
+        if not QTY_RE.fullmatch(text):
+            return None
+        q = float(text)
+    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+        q = val
+    else:
+        return None
+    return round(float(q), 2) if 0 < q < 1e12 and round(q, 2) > 0 else None
+
+
+def parse_date(val):
+    """Validate DD-MM-YYYY; return date or None."""
+    if not isinstance(val, str) or not DATE_RE.fullmatch(val.strip()):
+        return None
+    try:
+        day = datetime.strptime(val.strip(), "%d-%m-%Y").date()
+    except ValueError:
+        return None
+    return day if 2000 <= day.year <= 2100 else None
+
+
+def build_area_metrics(collections, recycling):
+    """Aggregate collected, pending, recyclable, other, and recycled totals per area."""
+    rec_by_id = {}
+    for tx in recycling:
+        rid = tx["record_id"].strip().upper()
+        rec_by_id[rid] = rec_by_id.get(rid, 0.0) + tx["quantity_recycled"]
+
+    metrics = {}
+    for r in collections:
+        area = normalize_area(r["area_name"])
+        m = metrics.setdefault(area, {
+            "collected": 0.0, "pending": 0.0, "recyclable": 0.0,
+            "other": 0.0, "recycled": 0.0, "pending_n": 0,
+        })
+        if r["status"] == "Collected":
+            m["collected"] += r["quantity"]
+            if r["waste_type"] in RECYCLABLE_TYPES:
+                m["recyclable"] += r["quantity"]
+                m["recycled"] += rec_by_id.get(r["record_id"].strip().upper(), 0.0)
+            else:
+                m["other"] += r["quantity"]
+        else:
+            m["pending"] += r["quantity"]
+            m["pending_n"] += 1
+    return metrics
+
+
+# --- 3. Load previous records ---
+def load_collections():
+    """Read Midori_records.csv (read-only). Bad rows are skipped with a warning."""
+    if not os.path.isfile(COLLECTIONS_FILE):
+        return [], False, f"[ERROR] {COLLECTIONS_FILE} not found (will not be created)."
+    if os.path.getsize(COLLECTIONS_FILE) == 0:
+        return [], False, f"[INFO] {COLLECTIONS_FILE} is empty."
+
+    try:
+        with open(COLLECTIONS_FILE, "r", newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            raw_headers = reader.fieldnames
+            if not raw_headers or not any(h.strip() for h in raw_headers):
+                return [], False, f"[INFO] {COLLECTIONS_FILE} is empty."
+            headers = [h.strip() for h in raw_headers]
+            if headers != CSV_HEADERS:
+                return [], False, f"[ERROR] Expected headers: {', '.join(CSV_HEADERS)}."
+            reader.fieldnames = headers
+            rows = list(reader)
+    except (OSError, UnicodeDecodeError, csv.Error) as err:
+        return [], False, f"[ERROR] Could not read {COLLECTIONS_FILE}: {err}"
+
+    records, seen, skipped = [], set(), 0
+    for i, row in enumerate(rows, start=2):
+        if None in row or any(row.get(c) is None for c in CSV_HEADERS):
+            print(f"[WARNING] Row {i} skipped: missing or extra columns.")
+            skipped += 1
+            continue
+
+        rid = row["Record ID"].strip().upper()
+        area = " ".join(row["Area Name"].split())
+        wtype = row["Waste Type"].strip().title()
+        qty = parse_qty(row["Quantity (kg)"])
+        dt = parse_date(row["Collection Date"])
+        status = row["Status"].strip().title()
+
+        checks = [
+            (REC_ID_RE.fullmatch(rid) and rid not in seen, f"invalid/duplicate Record ID '{rid}'"),
+            (AREA_RE.fullmatch(area), f"invalid Area Name '{area}'"),
+            (wtype in WASTE_TYPES, f"invalid Waste Type '{wtype}'"),
+            (qty is not None, f"invalid quantity '{row['Quantity (kg)']}'"),
+            (dt is not None, f"invalid date '{row['Collection Date']}'"),
+            (status in VALID_STATUSES, f"invalid Status '{status}'"),
+        ]
+        errors = [msg for ok, msg in checks if not ok]
+        if errors:
+            print(f"[WARNING] Row {i} skipped: {', '.join(errors)}.")
+            skipped += 1
+            continue
+
+        seen.add(rid)
+        records.append({
+            "record_id": rid, "area_name": normalize_area(area), "waste_type": wtype,
+            "quantity": qty, "date": dt.strftime("%d-%m-%Y"), "status": status,
+        })
+
+    if rows and not records:
+        return [], False, f"[ERROR] All {skipped} row(s) in {COLLECTIONS_FILE} were invalid."
+    return records, True, f"[OK] Loaded {len(records)} record(s) from {COLLECTIONS_FILE}, skipped {skipped}."
+
+
+def load_recycling(collections, collections_ok):
+    """Load and validate recycling.json (never modifies it)."""
+    if not os.path.isfile(RECYCLING_FILE):
+        return [], True, f"[INFO] {RECYCLING_FILE} not found. Starting empty."
+    try:
+        with open(RECYCLING_FILE, "r", encoding="utf-8-sig") as f:
+            raw = f.read()
+        if not raw.strip():
+            return [], True, f"[INFO] {RECYCLING_FILE} is empty. Starting empty."
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        return [], False, f"[ERROR] Failed to load {RECYCLING_FILE}: {err} (do NOT overwrite)."
+
+    if not isinstance(data, list):
+        return [], False, f"[ERROR] {RECYCLING_FILE} root must be a JSON list."
+
+    coll_map = {r["record_id"]: r for r in collections}
+    used, seen, txs = {}, set(), []
+
+    for i, item in enumerate(data, start=1):
+        if not isinstance(item, dict) or not JSON_KEYS.issubset(item):
+            return [], False, f"[ERROR] JSON item {i}: missing required keys."
+        if not all(isinstance(item[k], str) for k in ("transaction_id", "record_id", "material")):
+            return [], False, f"[ERROR] JSON item {i}: ID/material must be text."
+
+        tid = item["transaction_id"].strip().upper()
+        rid = item["record_id"].strip().upper()
+        mat = item["material"].strip().title()
+        qty = parse_qty(item["quantity_recycled"], allow_str=False)
+        dt = parse_date(item["date"])
+
+        checks = [
+            (TX_ID_RE.fullmatch(tid) and tid not in seen, f"invalid/duplicate tx ID '{tid}'"),
+            (REC_ID_RE.fullmatch(rid), f"invalid Record ID '{rid}'"),
+            (mat in RECYCLABLE_TYPES, f"non-recyclable/invalid material '{mat}'"),
+            (qty is not None, "invalid quantity_recycled"),
+            (dt is not None, f"invalid date '{item['date']}'"),
+        ]
+        for ok, msg in checks:
+            if not ok:
+                return [], False, f"[ERROR] JSON item {i}: {msg}."
+
+        if collections_ok and rid not in coll_map:
+            print(f"[WARNING] JSON item {i}: no valid record '{rid}' (kept in list, not counted in reports).")
+        elif collections_ok:
+            rec = coll_map[rid]
+            used[rid] = round(used.get(rid, 0.0) + qty, 2)
+            rule_checks = [
+                (rec["status"] == "Collected", f"links to Pending record '{rid}'"),
+                (rec["waste_type"] == mat, f"material '{mat}' mismatches '{rec['waste_type']}'"),
+                (dt >= parse_date(rec["date"]), f"date precedes collection date ({rec['date']})"),
+                (used[rid] <= rec["quantity"], f"recycled total exceeds collected qty for '{rid}'"),
+            ]
+            for ok, msg in rule_checks:
+                if not ok:
+                    return [], False, f"[ERROR] JSON item {i}: {msg}."
+
+        seen.add(tid)
+        txs.append({
+            "transaction_id": tid, "record_id": rid, "material": mat,
+            "quantity_recycled": qty, "date": dt.strftime("%d-%m-%Y"),
+        })
+
+    note = "" if collections_ok else " (CSV cross-check skipped)"
+    return txs, True, f"[OK] Loaded {len(txs)} transaction(s) from {RECYCLING_FILE}{note}."
+
+
+def load_previous_records(state=None):
+    """D3: Load Midori_records.csv (read-only) and recycling.json."""
+    state = {} if state is None else state
+    collections, coll_ok, coll_msg = load_collections()
+    print(coll_msg)
+    recycling, rec_ok, rec_msg = load_recycling(collections, coll_ok)
+    print(rec_msg)
+    state["collections_ok"], state["recycling_ok"] = coll_ok, rec_ok
+    return collections, recycling, state
+
+
+# --- 4. Generate area-wise waste report ---
+def show_waste_type_breakdown(collections):
+    areas = {}
+    for r in filter(lambda r: r["status"] == "Collected", collections):
+        area = normalize_area(r["area_name"])
+        types = areas.setdefault(area, {})
+        types[r["waste_type"]] = types.get(r["waste_type"], 0.0) + r["quantity"]
+
+    if areas:
+        print("\nCollected waste types by area (kg):")
+        for area, types in sorted(areas.items()):
+            print(f"  {area}: " + ", ".join(f"{t} {q:.2f}" for t, q in sorted(types.items())))
+
+
+def show_area_wise_report(collections, recycling):
+    """D4: Print an aligned area-wise waste and recycling report."""
+    print("\n---------- AREA-WISE WASTE REPORT ----------")
+    metrics = build_area_metrics(collections, recycling)
+    if not metrics:
+        print("No collection data available.")
+        return
+
+    w = max(10, max(len(a) for a in metrics))
+    hdr = f"{'Area':<{w}} {'Collected':>9} {'Pending':>8} {'Recycl.':>8} {'Other':>7} {'Recycled':>8} {'Rate':>9} {'Pend.#':>6}"
+    sep = "-" * len(hdr)
+    print(f"{hdr}\n{sep}")
+
+    has_low = False
+    for area, m in sorted(metrics.items(), key=lambda x: (-x[1]["collected"], x[0])):
+        if m["collected"] > 0:
+            rate = pct(m["recycled"], m["collected"])
+            is_low = is_below_target(m["recycled"], m["collected"])
+            has_low = has_low or is_low
+            rate_s = f"{rate:>7.2f}%{'*' if is_low else ' '}"
+        else:
+            rate_s = f"{'N/A':>8} "
+        print(
+            f"{area:<{w}} {m['collected']:>9.2f} {m['pending']:>8.2f} {m['recyclable']:>8.2f} "
+            f"{m['other']:>7.2f} {m['recycled']:>8.2f} {rate_s} {m['pending_n']:>6}"
+        )
+
+    tot = {k: sum(m[k] for m in metrics.values()) for k in ("collected", "pending", "recyclable", "other", "recycled", "pending_n")}
+    tot_rate = f"{pct(tot['recycled'], tot['collected']):>7.2f}% " if tot["collected"] > 0 else f"{'N/A':>8} "
+    print(sep)
+    print(
+        f"{'TOTAL':<{w}} {tot['collected']:>9.2f} {tot['pending']:>8.2f} {tot['recyclable']:>8.2f} "
+        f"{tot['other']:>7.2f} {tot['recycled']:>8.2f} {tot_rate} {tot['pending_n']:>6}"
+    )
+    if has_low:
+        print(f"* Area is below the {LOW_RATE:.0f}% recycling rate target.")
+    show_waste_type_breakdown(collections)
+
+
+# --- 5. Generate environmental performance report ---
+def build_environmental_report_text(collections, recycling):
+    """Build formatted text for the environmental performance report."""
+    metrics = build_area_metrics(collections, recycling)
+    collected = list(filter(lambda r: r["status"] == "Collected", collections))
+    pending = list(filter(lambda r: r["status"] == "Pending", collections))
+    tot = {k: sum(m[k] for m in metrics.values()) for k in ("collected", "pending", "recyclable", "other", "recycled")}
+
+    by_cat = {}
+    for r in collected:
+        by_cat[r["waste_type"]] = by_cat.get(r["waste_type"], 0.0) + r["quantity"]
+    if by_cat:
+        max_cat = max(by_cat.values())
+        top_cats = ", ".join(sorted(c for c, v in by_cat.items() if round(v, 2) == round(max_cat, 2)))
+        top_cat_line = f"{top_cats} ({max_cat:.2f} kg, {pct(max_cat, tot['collected']):.2f}%)"
+    else:
+        top_cat_line = "N/A"
+
+    ranked = sorted(((a, m["collected"]) for a, m in metrics.items() if m["collected"] > 0), key=lambda x: (-x[1], x[0]))
+    low = sorted(
+        filter(
+            lambda x: is_below_target(x[1]["recycled"], x[1]["collected"]),
+            ((a, m, pct(m["recycled"], m["collected"])) for a, m in metrics.items() if m["collected"] > 0),
+        ),
+        key=lambda x: (x[2], x[0]),
+    )
+    pending_areas = sorted({normalize_area(r["area_name"]) for r in pending})
+    average = tot["collected"] / len(ranked) if ranked else 0.0
+
+    w = max(12, max((len(a) for a in metrics), default=12))
+    rule = "=" * 64
+    lines = [
+        rule,
+        "   GREENCITY MUNICIPAL ENVIRONMENTAL PERFORMANCE REPORT",
+        rule,
+        f"Generated On : {datetime.now().strftime('%d-%m-%Y %H:%M:%S')}",
+        f"Source CSV   : {COLLECTIONS_FILE} (read-only)",
+        "",
+        "1. OVERALL SUMMARY",
+        f"   Records (Total/Coll./Pend.) : {len(collections)} ({len(collected)} / {len(pending)})",
+        f"   Total Collected Waste       : {tot['collected']:.2f} kg",
+        f"   Average per Area            : {average:.2f} kg",
+        f"   Total Pending Waste         : {tot['pending']:.2f} kg",
+        f"   Recyclable Collected        : {tot['recyclable']:.2f} kg ({pct(tot['recyclable'], tot['collected']):.2f}%)",
+        f"   Non-Recyclable (Other)      : {tot['other']:.2f} kg ({pct(tot['other'], tot['collected']):.2f}%)",
+        f"   Total Recycled              : {tot['recycled']:.2f} kg",
+        f"   Overall Recycling Rate      : {pct(tot['recycled'], tot['collected']):.2f}%",
+        f"   Recyclable Recovery Rate    : {pct(tot['recycled'], tot['recyclable']):.2f}%",
+        f"   Top Waste Category          : {top_cat_line}",
+        "",
+        "2. TOP 3 WASTE-GENERATING AREAS",
+        *([f"   {i}. {a:<{w}} {kg:>9.2f} kg ({pct(kg, tot['collected']):.2f}%)" for i, (a, kg) in enumerate(ranked[:3], 1)]
+          or ["   No collected waste data yet."]),
+        "",
+        f"3. AREAS BELOW {LOW_RATE:.0f}% RECYCLING RATE",
+        *([f"   - {a:<{w}} {r:>6.2f}% (+{max(0.0, round(LOW_RATE / 100 * m['collected'] - m['recycled'], 2)):.2f} kg needed)" for a, m, r in low]
+          or ["   None (or no collected waste data yet)."]),
+        "",
+        "4. PENDING PICKUP AREAS",
+        f"   {', '.join(pending_areas) if pending_areas else 'None'}",
+        "",
+        "5. RECOMMENDATIONS",
+    ]
+
+    recs = []
+    if low:
+        recs.append(f"   - Focus segregation/recycling drives in: {', '.join(a for a, _, _ in low)}.")
+    if pending_areas:
+        recs.append(f"   - Clear pending pickups in: {', '.join(pending_areas)}.")
+    gap = round(tot["recyclable"] - tot["recycled"], 2)
+    if gap > 0:
+        recs.append(f"   - Recover remaining {gap:.2f} kg of unrecycled recyclable waste.")
+    if not recs:
+        recs.append("   - Maintain current recycling performance." if collections else "   - Add collection records and reload.")
+    return "\n".join(lines + recs + [rule])
+
+
+def generate_environmental_report(collections, recycling):
+    """D5: Print environmental performance report and save to .txt."""
+    print("\n---------- ENVIRONMENTAL PERFORMANCE REPORT ----------")
+    report = build_environmental_report_text(collections, recycling)
+    print(report)
+    try:
+        with open(REPORT_FILE, "w", encoding="utf-8") as f:
+            f.write(report + "\n")
+        print(f"\n[SUCCESS] Report saved to {REPORT_FILE}.")
+    except OSError as err:
+        print(f"\n[ERROR] Could not save {REPORT_FILE}: {err}")
+
+
+if __name__ == "__main__":
+    collections, recycling, state = load_previous_records()
+    if state["collections_ok"] and state["recycling_ok"]:
+        show_area_wise_report(collections, recycling)
+        generate_environmental_report(collections, recycling)
+    else:
+        print("Reports not generated. Fix the file errors above first.")
