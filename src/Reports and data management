@@ -11,7 +11,7 @@ import os
 import re
 from datetime import datetime
 
-# --- Config & constants (share keys/names with teammates) ---
+# --- Config & constants ---
 COLLECTIONS_FILE = "Midori_records.csv"   # Read-only: never created/modified
 RECYCLING_FILE   = "recycling.json"
 REPORT_FILE      = "environmental_report.txt"
