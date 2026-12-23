@@ -21,11 +21,11 @@ def top_thr(data):
 
 def common_waste(data):
     dict_of_catgories = {}
-        for i in data:
-            if i['category'] in dict_of_catgories:
-                dict_of_catgories[i['category']] += int(i['waste'])
-            else:
-                dict_of_catgories[i['category']] = int(i['waste'])
+    for i in data:
+        if i['category'] in dict_of_catgories:
+            dict_of_catgories[i['category']] += int(i['waste'])
+        else:
+            dict_of_catgories[i['category']] = int(i['waste'])
     most_common_category = max(dict_of_catgories, key=dict_of_catgories.get)
     return most_common_category
 
